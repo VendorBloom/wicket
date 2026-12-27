@@ -1,0 +1,28 @@
+name: apply
+on:
+  push:
+    branches: [VendorBloom-patch-1]
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.repository == 'VendorBloom/wicket'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: VendorBloom-patch-1
+          fetch-depth: 0
+      - run: |
+          set -e
+          cp change.patch /tmp/change.patch
+          git config user.name "${{ github.actor }}"
+          git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          git fetch -q https://github.com/apache/wicket.git master
+          git checkout -q -b refuse-pages-loaded-without-navigation FETCH_HEAD
+          git apply --3way --index /tmp/change.patch
+          git mailinfo -k /tmp/body /tmp/diff < /tmp/change.patch > /tmp/info
+          { echo "Refuse pages that another origin loads without navigating to them"; echo; cat /tmp/body; } > /tmp/msg
+          git commit -q -F /tmp/msg
+          git show --stat --format='%an <%ae>%n%n%B' HEAD
+          git push origin HEAD:refs/heads/refuse-pages-loaded-without-navigation
