@@ -1,0 +1,939 @@
+From 5794619e890819c9042590726b738e3f2abf19b0 Mon Sep 17 00:00:00 2001
+From: PLACEHOLDER author <placeholder@example.invalid>
+Date: Sat, 26 Dec 2026 11:05:04 +0000
+Subject: [PATCH] Refuse pages that another origin loads without navigating to
+ them
+
+ResourceIsolationRequestCycleListener asked its policies about listener
+invocations only. FetchMetadataResourceIsolationPolicy has had a rule for
+renders since requests have a type: another origin may render a page by
+navigating to it, and in no other way. The listener left every render out
+before it asked, so in a default application that rule never applied. Any
+site could load any page as a script, an image or a stylesheet, through
+fetch, or inside an <object> or <embed>. The page was created and rendered
+each time, with the session of the user where the browser sends the cookie,
+as it does for another subdomain or port of the same site.
+
+The listener now asks the policies about a render as well, through the new
+IResourceIsolationPolicy#isRenderAllowed. This is a method of its own
+because a render differs from a listener invocation in three ways:
+
+- it is decided before the page is created, so no code of the page runs for
+  a request that is refused. isRequestAllowed takes the page itself;
+- a request that no policy can decide on is rendered, whatever the action
+  for an unknown outcome is. Crawlers, monitoring and other clients that are
+  not browsers send no Fetch Metadata;
+- it answers UNKNOWN by default, so a policy that was written for listener
+  invocations does not start to refuse pages.
+
+Every navigation still renders a page: a link, an <iframe>, and also a form
+on another site that posts to a page, which is how a payment or identity
+provider sends the user back. An error page is rendered for any request,
+because the container asks for it. Tests and applications that send no
+request of another origin see no difference.
+
+An application whose pages are loaded by another origin in a way that is not
+a navigation gets a 403 for these requests now. It can let some pages
+through with a policy of its own, or turn the check off with
+ResourceIsolationConfiguration#setRenderChecked. The migration guide
+describes who is affected. A subclass of the listener that already checks
+renders by overriding isChecked(IRequestHandler) behaves as before.
+
+A request for a page costs up to three lookups of a request header and one
+in the set of exempted paths. Nothing is added to the page or the session.
+
+SECURITY.md says that this is defence in depth and does not extend the
+boundary that is described there.
+
+Generated-by: Claude Opus 5.6
+---
+ SECURITY.md                                   |  14 +-
+ migration-to-12.md                            |  22 +-
+ .../http/ResourceIsolationRenderTest.java     | 363 ++++++++++++++++++
+ .../FetchMetadataResourceIsolationPolicy.java |  59 ++-
+ .../http/IResourceIsolationPolicy.java        |  24 ++
+ .../http/ResourceIsolationConfiguration.java  |  43 ++-
+ ...ResourceIsolationRequestCycleListener.java |  82 +++-
+ .../main/asciidoc/security/security_5.adoc    |  36 +-
+ 8 files changed, 602 insertions(+), 41 deletions(-)
+ create mode 100644 wicket-core-tests/src/test/java/org/apache/wicket/protocol/http/ResourceIsolationRenderTest.java
+
+diff --git a/SECURITY.md b/SECURITY.md
+index 6aff5933..ecd894a6 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -517,12 +517,14 @@ for another origin to reach one is a vulnerability.
+ 
+ Two things sit deliberately outside that boundary:
+ 
+-- **Rendering a page is allowed.** A page may be reached by a simple top-level
+-  navigation from anywhere, so that pages remain linkable from other sites. Only
+-  the invocation of a listener is refused. This holds for every render, not only
+-  for top-level navigations: a page reached as a subresource load, through
+-  `fetch`, or inside an `<object>` or `<embed>` is not refused either, because
+-  the listener does not consult a policy for renders at all. A page whose render
++- **Rendering a page is allowed.** A page may be reached by a navigation from
++  anywhere, so that pages remain linkable from other sites. A navigation in a
++  frame and a form on another site that posts to a page count as well. From
++  Wicket 12 on, the listener does refuse a page that another origin loads in any
++  other way: as a subresource, through `fetch`, or inside an `<object>` or
++  `<embed>`. That is defence in depth and not part of this boundary, because a
++  request without Fetch Metadata is always rendered. In Wicket 10 and 11 the
++  listener does not consult a policy for renders at all. A page whose render
+   alone discloses something sensitive cannot rely on this listener.
+ - **Sibling origins may be trusted explicitly.** `Sec-Fetch-Site: same-site`
+   means a different origin on the same registrable domain and scheme, such as
+diff --git a/migration-to-12.md b/migration-to-12.md
+index 40ca5f63..a2c62fa7 100644
+--- a/migration-to-12.md
++++ b/migration-to-12.md
+@@ -168,7 +168,7 @@ Wicket 10.13.0 and 11.1.0 have `setIncludeSubpackages(boolean)` as well, but kee
+ 
+ ## CSRF protection is on by default
+ 
+-`WebApplication` now registers `ResourceIsolationRequestCycleListener` by default ([#2107](https://github.com/apache/wicket/issues/2107)). Before, an application had no protection against cross-site request forgery unless it added the listener itself. Now a request from another origin that invokes a listener, such as a link click, a form submit or an Ajax call, is aborted with `403 Forbidden`. Rendering a page is still allowed, so pages can still be linked to from other sites.
++`WebApplication` now registers `ResourceIsolationRequestCycleListener` by default ([#2107](https://github.com/apache/wicket/issues/2107)). Before, an application had no protection against cross-site request forgery unless it added the listener itself. Now a request from another origin that invokes a listener, such as a link click, a form submit or an Ajax call, is aborted with `403 Forbidden`. Navigating to a page is still allowed, so pages can still be linked to from other sites.
+ 
+ The listener is configured through `getSecuritySettings().getResourceIsolationConfiguration()` in `init()`, and is created from that configuration when the application has been initialized:
+ 
+@@ -199,6 +199,26 @@ By default the listener consults only `FetchMetadataResourceIsolationPolicy`. Un
+ 
+ `setUnknownOutcomeAction(CsrfAction.ALLOW)` lets such requests through, from any origin. `setPolicies(new FetchMetadataResourceIsolationPolicy(), new OriginResourceIsolationPolicy())` restores the policies of Wicket 11.
+ 
++### Pages that another origin loads without navigating to them are aborted
++
++The listener also checks the render of a page. Another origin can still navigate to a page, in a tab or in an `<iframe>`, and a form on another site can still post to one. A page that another origin loads in any other way is aborted with `403 Forbidden` before the page is created. This affects:
++
++- a page that another origin loads through `fetch` or `XMLHttpRequest`, for example one that renders a feed or a fragment. Another subdomain or port of the same site is another origin too;
++- a page that another origin uses as a script, a stylesheet or an image, or embeds with `<object>` or `<embed>`. An identity provider that signs the user out by loading a page of the application as an image is one case.
++
++A request without Fetch Metadata is rendered as before, so crawlers, monitoring and other clients that are not browsers are not affected.
++
++`setRenderChecked(false)` turns this check off and keeps the protection of listeners. To let other origins load only some pages, put a policy in front that returns `ALLOWED` for them from `IResourceIsolationPolicy#isRenderAllowed`:
++
++```java
++getSecuritySettings().getResourceIsolationConfiguration()
++	.setPolicies(new PublicPagesPolicy(), new FetchMetadataResourceIsolationPolicy());
++```
++
++`addExemptedPaths` lets these requests in as well, but it also lets any origin invoke the listeners of the pages at these paths.
++
++A subclass of the listener that overrides `isChecked(IRequestHandler)` to check renders as well, as the user guide of Wicket 11 describes, keeps working and is no longer needed. It creates the page before checking it, and by default it aborts every request for a page that carries no Fetch Metadata. A subclass that opts pages out with `isChecked(IRequestablePage)` has to opt them out of this check as well, with `isRenderChecked(RenderPageRequestHandler)`: the page has not been created yet when that is asked, but its class is known.
++
+ ### WebSocket connections
+ 
+ With `wicket-native-websocket`, the opening of a WebSocket connection to a page is judged by the same configuration. Chromium sends no Fetch Metadata with a WebSocket handshake, so `wicket-native-websocket` adds a fallback policy that judges a handshake without it by its `Origin`. It is added with `addFallbackPolicies`, so it stays when the application calls `setPolicies`.
+diff --git a/wicket-core-tests/src/test/java/org/apache/wicket/protocol/http/ResourceIsolationRenderTest.java b/wicket-core-tests/src/test/java/org/apache/wicket/protocol/http/ResourceIsolationRenderTest.java
+new file mode 100644
+index 00000000..fea18ccd
+--- /dev/null
++++ b/wicket-core-tests/src/test/java/org/apache/wicket/protocol/http/ResourceIsolationRenderTest.java
+@@ -0,0 +1,363 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.wicket.protocol.http;
++
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.CORS;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.CROSS_SITE;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.DEST_DOCUMENT;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.DEST_EMBED;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.DEST_IMAGE;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.DEST_OBJECT;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.DEST_SCRIPT;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.MODE_NAVIGATE;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.MODE_NO_CORS;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.SAME_ORIGIN;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.SAME_SITE;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.SEC_FETCH_DEST_HEADER;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.SEC_FETCH_MODE_HEADER;
++import static org.apache.wicket.protocol.http.FetchMetadataResourceIsolationPolicy.SEC_FETCH_SITE_HEADER;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.function.Consumer;
++
++import jakarta.servlet.DispatcherType;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++
++import org.apache.wicket.MarkupContainer;
++import org.apache.wicket.core.request.handler.IPageClassRequestHandler;
++import org.apache.wicket.markup.IMarkupResourceStreamProvider;
++import org.apache.wicket.markup.html.WebPage;
++import org.apache.wicket.markup.html.link.Link;
++import org.apache.wicket.mock.MockApplication;
++import org.apache.wicket.protocol.http.ResourceIsolationRequestCycleListener.CsrfAction;
++import org.apache.wicket.protocol.http.mock.MockHttpServletRequest;
++import org.apache.wicket.request.component.IRequestablePage;
++import org.apache.wicket.util.resource.IResourceStream;
++import org.apache.wicket.util.resource.StringResourceStream;
++import org.apache.wicket.util.tester.WicketTester;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++/**
++ * Which requests of another origin {@link ResourceIsolationRequestCycleListener} lets render a
++ * page.
++ */
++class ResourceIsolationRenderTest
++{
++	private static final String EMPTY = "empty";
++
++	private static int created;
++
++	private static int rendered;
++
++	private static int clicked;
++
++	private WicketTester tester;
++
++	@AfterEach
++	void destroy()
++	{
++		tester.destroy();
++	}
++
++	@Test
++	void anotherOriginCannotLoadAPageAsASubresource()
++	{
++		start(config -> {
++		});
++
++		for (String site : new String[] { CROSS_SITE, SAME_SITE })
++		{
++			assertRefused(site, MODE_NO_CORS, DEST_SCRIPT);
++			assertRefused(site, MODE_NO_CORS, DEST_IMAGE);
++			assertRefused(site, MODE_NO_CORS, EMPTY);
++			assertRefused(site, CORS, EMPTY);
++		}
++	}
++
++	@Test
++	void anotherOriginCannotLoadAPageInAnObjectOrEmbed()
++	{
++		start(config -> {
++		});
++
++		assertRefused(CROSS_SITE, MODE_NAVIGATE, DEST_OBJECT);
++		assertRefused(CROSS_SITE, MODE_NAVIGATE, DEST_EMBED);
++	}
++
++	@Test
++	void anotherOriginCanNavigateToAPage()
++	{
++		start(config -> {
++		});
++
++		assertRendered(CROSS_SITE, MODE_NAVIGATE, DEST_DOCUMENT);
++		assertRendered(CROSS_SITE, MODE_NAVIGATE, "iframe");
++		assertRendered(SAME_SITE, MODE_NAVIGATE, DEST_DOCUMENT);
++	}
++
++	/** A payment or identity provider sends the user back this way. */
++	@Test
++	void aFormOfAnotherOriginCanPostToAPage()
++	{
++		start(config -> {
++		});
++
++		tester.getRequest().setMethod("POST");
++
++		assertRendered(CROSS_SITE, MODE_NAVIGATE, DEST_DOCUMENT);
++	}
++
++	@Test
++	void theApplicationItselfCanLoadAPageInAnyWay()
++	{
++		start(config -> {
++		});
++
++		assertRendered(SAME_ORIGIN, CORS, EMPTY);
++		assertRendered(SAME_ORIGIN, MODE_NAVIGATE, DEST_OBJECT);
++	}
++
++	@Test
++	void aTrustedSiblingOriginCanLoadAPageInAnyWay()
++	{
++		start(config -> config
++			.setPolicies(new FetchMetadataResourceIsolationPolicy().setSameSiteAllowed(true)));
++
++		assertRendered(SAME_SITE, CORS, EMPTY);
++		assertRefused(CROSS_SITE, CORS, EMPTY);
++	}
++
++	/**
++	 * Crawlers, monitoring and other clients that are no browser send no Fetch Metadata. An unknown
++	 * outcome aborts a listener invocation by default, but never a render.
++	 */
++	@Test
++	void aRequestWithoutFetchMetadataIsRendered()
++	{
++		start(config -> {
++		});
++		tester.setFetchMetadataEnabled(false);
++
++		tester.executeUrl("page");
++
++		assertEquals(HttpServletResponse.SC_OK, tester.getLastResponse().getStatus());
++		assertEquals(1, created);
++	}
++
++	@Test
++	void aStoredPageIsNotRenderedForAnotherOrigin()
++	{
++		start(config -> {
++		});
++		tester.startPage(TestPage.class);
++		int pageId = tester.getLastRenderedPage().getPageId();
++		rendered = 0;
++
++		request(CROSS_SITE, CORS, EMPTY, "wicket/page?" + pageId);
++
++		assertEquals(HttpServletResponse.SC_FORBIDDEN, tester.getLastResponse().getStatus());
++		assertEquals(0, rendered);
++	}
++
++	@Test
++	void theCheckOfRendersCanBeTurnedOffOnItsOwn()
++	{
++		start(config -> config.setRenderChecked(false));
++
++		assertRendered(CROSS_SITE, MODE_NO_CORS, DEST_SCRIPT);
++		assertListenerRefused();
++	}
++
++	@Test
++	void anExemptedPathIsRendered()
++	{
++		start(config -> config.addExemptedPaths("/page"));
++
++		assertRendered(CROSS_SITE, CORS, EMPTY);
++	}
++
++	@Test
++	void onlyTheActionAllowRendersADisallowedPage()
++	{
++		start(config -> config.setDisallowedOutcomeAction(CsrfAction.SUPPRESS));
++		assertRefused(CROSS_SITE, CORS, EMPTY);
++		tester.destroy();
++
++		start(config -> config.setDisallowedOutcomeAction(CsrfAction.ALLOW));
++		assertRendered(CROSS_SITE, CORS, EMPTY);
++	}
++
++	@Test
++	void aPolicyCanOpenOnePageToOtherOriginsWithoutOpeningItsListeners()
++	{
++		List<Integer> createdWhenAsked = new ArrayList<>();
++		start(config -> config.setPolicies(new IResourceIsolationPolicy()
++		{
++			@Override
++			public ResourceIsolationOutcome isRequestAllowed(HttpServletRequest request,
++				IRequestablePage targetPage)
++			{
++				return ResourceIsolationOutcome.UNKNOWN;
++			}
++
++			@Override
++			public ResourceIsolationOutcome isRenderAllowed(HttpServletRequest request,
++				IPageClassRequestHandler target)
++			{
++				Class<?> pageClass = target.getPageClass();
++				createdWhenAsked.add(created);
++				return TestPage.class.equals(pageClass) ? ResourceIsolationOutcome.ALLOWED
++					: ResourceIsolationOutcome.UNKNOWN;
++			}
++		}, new FetchMetadataResourceIsolationPolicy()));
++
++		assertRendered(CROSS_SITE, CORS, EMPTY);
++		int createdBefore = createdWhenAsked.get(0);
++		assertEquals(0, createdBefore, "the policy is asked before the page is created");
++		assertListenerRefused();
++	}
++
++	/** A policy from before the check of renders applies the rules for a listener invocation. */
++	@Test
++	void aPolicyThatOnlyKnowsListenerInvocationsDoesNotDecideOnRenders()
++	{
++		start(config -> config.setPolicies(
++			(request, page) -> IResourceIsolationPolicy.ResourceIsolationOutcome.DISALLOWED));
++
++		assertRendered(CROSS_SITE, MODE_NAVIGATE, DEST_DOCUMENT);
++	}
++
++	/** The error page of a missing image that another site shows, for instance. */
++	@Test
++	void anErrorPageIsRenderedForAnyRequest()
++	{
++		start(config -> {
++		});
++		MockHttpServletRequest request = new MockHttpServletRequest(tester.getApplication(),
++			tester.getHttpSession(), tester.getServletContext())
++		{
++			@Override
++			public DispatcherType getDispatcherType()
++			{
++				return DispatcherType.ERROR;
++			}
++		};
++		request.setURL("page");
++		request.addHeader(SEC_FETCH_SITE_HEADER, CROSS_SITE);
++		request.addHeader(SEC_FETCH_MODE_HEADER, MODE_NO_CORS);
++		request.addHeader(SEC_FETCH_DEST_HEADER, DEST_IMAGE);
++
++		tester.processRequest(request);
++
++		assertEquals(1, created);
++	}
++
++	private void assertRefused(String site, String mode, String dest)
++	{
++		created = 0;
++		request(site, mode, dest, "page");
++
++		String load = site + " " + mode + " " + dest;
++		assertEquals(HttpServletResponse.SC_FORBIDDEN, tester.getLastResponse().getStatus(), load);
++		assertEquals(0, created, load + " created a page");
++	}
++
++	private void assertRendered(String site, String mode, String dest)
++	{
++		created = 0;
++		request(site, mode, dest, "page");
++
++		String load = site + " " + mode + " " + dest;
++		assertEquals(HttpServletResponse.SC_OK, tester.getLastResponse().getStatus(), load);
++		assertEquals(1, created, load);
++	}
++
++	private void assertListenerRefused()
++	{
++		tester.startPage(TestPage.class);
++		tester.addRequestHeader(SEC_FETCH_SITE_HEADER, CROSS_SITE);
++		tester.clickLink("link");
++
++		assertEquals(HttpServletResponse.SC_FORBIDDEN, tester.getLastResponse().getStatus());
++		assertEquals(0, clicked);
++	}
++
++	private void request(String site, String mode, String dest, String url)
++	{
++		tester.addRequestHeader(SEC_FETCH_SITE_HEADER, site);
++		tester.addRequestHeader(SEC_FETCH_MODE_HEADER, mode);
++		tester.addRequestHeader(SEC_FETCH_DEST_HEADER, dest);
++		tester.executeUrl(url);
++	}
++
++	private void start(Consumer<ResourceIsolationConfiguration> configuration)
++	{
++		created = 0;
++		rendered = 0;
++		clicked = 0;
++		tester = new WicketTester(new MockApplication()
++		{
++			@Override
++			protected void init()
++			{
++				super.init();
++				mountPage("/page", TestPage.class);
++				configuration.accept(getSecuritySettings().getResourceIsolationConfiguration());
++			}
++		});
++	}
++
++	/** Counts how often it is created, rendered and clicked. */
++	public static class TestPage extends WebPage implements IMarkupResourceStreamProvider
++	{
++		private static final long serialVersionUID = 1L;
++
++		public TestPage()
++		{
++			created++;
++			add(new Link<Void>("link")
++			{
++				private static final long serialVersionUID = 1L;
++
++				@Override
++				public void onClick()
++				{
++					clicked++;
++				}
++			});
++		}
++
++		@Override
++		protected void onBeforeRender()
++		{
++			super.onBeforeRender();
++			rendered++;
++		}
++
++		@Override
++		public IResourceStream getMarkupResourceStream(MarkupContainer container,
++			Class<?> containerClass)
++		{
++			return new StringResourceStream(
++				"<!DOCTYPE html><html><body><a wicket:id=\"link\">link</a></body></html>");
++		}
++	}
++}
+diff --git a/wicket-core/src/main/java/org/apache/wicket/protocol/http/FetchMetadataResourceIsolationPolicy.java b/wicket-core/src/main/java/org/apache/wicket/protocol/http/FetchMetadataResourceIsolationPolicy.java
+index 4d06a607..9edc8e55 100644
+--- a/wicket-core/src/main/java/org/apache/wicket/protocol/http/FetchMetadataResourceIsolationPolicy.java
++++ b/wicket-core/src/main/java/org/apache/wicket/protocol/http/FetchMetadataResourceIsolationPolicy.java
+@@ -19,6 +19,7 @@ package org.apache.wicket.protocol.http;
+ import jakarta.servlet.http.HttpServletRequest;
+ import jakarta.servlet.http.HttpServletResponse;
+ 
++import org.apache.wicket.core.request.handler.IPageClassRequestHandler;
+ import org.apache.wicket.request.component.IRequestablePage;
+ import org.apache.wicket.util.string.Strings;
+ 
+@@ -98,15 +99,7 @@ public class FetchMetadataResourceIsolationPolicy implements IResourceIsolationP
+ 			return ResourceIsolationOutcome.UNKNOWN;
+ 		}
+ 
+-		// Allow same-origin and browser-initiated requests. A browser cannot be made to report
+-		// 'none' by another document, so it is not a forgeable value.
+-		if (SAME_ORIGIN.equals(site) || NONE.equals(site))
+-		{
+-			return ResourceIsolationOutcome.ALLOWED;
+-		}
+-
+-		// Allow requests from a sibling origin on the same site only when configured to do so
+-		if (SAME_SITE.equals(site) && sameSiteAllowed)
++		if (isTrustedSite(site))
+ 		{
+ 			return ResourceIsolationOutcome.ALLOWED;
+ 		}
+@@ -119,6 +112,30 @@ public class FetchMetadataResourceIsolationPolicy implements IResourceIsolationP
+ 			: ResourceIsolationOutcome.DISALLOWED;
+ 	}
+ 
++	/**
++	 * Allows another origin to render a page through a navigation, in a tab or in a frame, and
++	 * refuses every other way to load one: as a script, an image or another subresource, through
++	 * {@code fetch}, or inside an {@code <object>} or {@code <embed>}.
++	 * <p>
++	 * Unlike {@link RequestType#RENDER}, this allows a navigation that posts, because that is how a
++	 * payment or identity provider sends the user back to a page.
++	 *
++	 * @since 12.0.0
++	 */
++	@Override
++	public ResourceIsolationOutcome isRenderAllowed(HttpServletRequest request,
++		IPageClassRequestHandler target)
++	{
++		String site = request.getHeader(SEC_FETCH_SITE_HEADER);
++		if (Strings.isEmpty(site))
++		{
++			return ResourceIsolationOutcome.UNKNOWN;
++		}
++
++		return isTrustedSite(site) || isNavigation(request) ? ResourceIsolationOutcome.ALLOWED
++			: ResourceIsolationOutcome.DISALLOWED;
++	}
++
+ 	/**
+ 	 * Sets whether requests from a different origin on the same site are allowed to invoke a
+ 	 * listener. {@code Sec-Fetch-Site: same-site} means the request comes from the same registrable
+@@ -130,8 +147,9 @@ public class FetchMetadataResourceIsolationPolicy implements IResourceIsolationP
+ 	 * user content, or an XSS elsewhere on the site - can then perform actions in the context of an
+ 	 * authenticated user, because the browser sends the session cookie on a same-site request.
+ 	 * <p>
+-	 * This setting does not affect renders: a page can always be reached by a simple top-level
+-	 * navigation, from a sibling origin or from another site entirely.
++	 * A page can always be reached by a navigation, from a sibling origin or from another site
++	 * entirely. With this setting a sibling origin can also load it in any other way, for instance
++	 * through {@code fetch}.
+ 	 *
+ 	 * @param sameSiteAllowed
+ 	 *            {@code true} to trust every origin on the same site
+@@ -153,16 +171,25 @@ public class FetchMetadataResourceIsolationPolicy implements IResourceIsolationP
+ 		return sameSiteAllowed;
+ 	}
+ 
++	private boolean isTrustedSite(String site)
++	{
++		// A browser cannot be made to report 'none' by another document, so it is not a forgeable
++		// value.
++		return SAME_ORIGIN.equals(site) || NONE.equals(site)
++			|| SAME_SITE.equals(site) && sameSiteAllowed;
++	}
++
+ 	private boolean isAllowedTopLevelNavigation(HttpServletRequest request)
++	{
++		return "GET".equalsIgnoreCase(request.getMethod()) && isNavigation(request);
++	}
++
++	private boolean isNavigation(HttpServletRequest request)
+ 	{
+ 		String mode = request.getHeader(SEC_FETCH_MODE_HEADER);
+ 		String dest = request.getHeader(SEC_FETCH_DEST_HEADER);
+ 
+-		boolean isSimpleTopLevelNavigation = MODE_NAVIGATE.equals(mode)
+-			&& "GET".equalsIgnoreCase(request.getMethod());
+-		boolean isNotObjectOrEmbedRequest = !DEST_EMBED.equals(dest) && !DEST_OBJECT.equals(dest);
+-
+-		return isSimpleTopLevelNavigation && isNotObjectOrEmbedRequest;
++		return MODE_NAVIGATE.equals(mode) && !DEST_EMBED.equals(dest) && !DEST_OBJECT.equals(dest);
+ 	}
+ 
+ 	/**
+diff --git a/wicket-core/src/main/java/org/apache/wicket/protocol/http/IResourceIsolationPolicy.java b/wicket-core/src/main/java/org/apache/wicket/protocol/http/IResourceIsolationPolicy.java
+index 11cb61bc..87f390ca 100644
+--- a/wicket-core/src/main/java/org/apache/wicket/protocol/http/IResourceIsolationPolicy.java
++++ b/wicket-core/src/main/java/org/apache/wicket/protocol/http/IResourceIsolationPolicy.java
+@@ -19,6 +19,7 @@ package org.apache.wicket.protocol.http;
+ import jakarta.servlet.http.HttpServletRequest;
+ import jakarta.servlet.http.HttpServletResponse;
+ 
++import org.apache.wicket.core.request.handler.IPageClassRequestHandler;
+ import org.apache.wicket.request.component.IRequestablePage;
+ 
+ /**
+@@ -108,6 +109,29 @@ public interface IResourceIsolationPolicy
+ 		return isRequestAllowed(request, targetPage);
+ 	}
+ 
++	/**
++	 * Is the given request allowed to render a page. {@link ResourceIsolationRequestCycleListener}
++	 * asks this before the page is created, so no code of the page runs for a request that is
++	 * refused.
++	 * <p>
++	 * A render is refused only when this returns {@link ResourceIsolationOutcome#DISALLOWED}. When
++	 * every policy returns {@link ResourceIsolationOutcome#UNKNOWN}, which is what the default
++	 * implementation does, the page is rendered.
++	 *
++	 * @param request
++	 *            request
++	 * @param target
++	 *            names the page that is going to be rendered. Asking for its class creates no page,
++	 *            but loads the page when the request is for one that is stored.
++	 * @return outcome, must not be <code>null</code>
++	 * @since 12.0.0
++	 */
++	default ResourceIsolationOutcome isRenderAllowed(HttpServletRequest request,
++		IPageClassRequestHandler target)
++	{
++		return ResourceIsolationOutcome.UNKNOWN;
++	}
++
+ 	/**
+ 	 * Set possible response headers.
+ 	 * 
+diff --git a/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationConfiguration.java b/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationConfiguration.java
+index c4f7fb0a..e171c63c 100644
+--- a/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationConfiguration.java
++++ b/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationConfiguration.java
+@@ -41,6 +41,8 @@ import org.apache.wicket.util.string.Strings;
+  * By default the listener is enabled, consults only {@link FetchMetadataResourceIsolationPolicy},
+  * and aborts a listener invocation with {@code 403 Forbidden} when that policy disallows it or
+  * cannot decide, which is the case for a request that carries no {@code Sec-Fetch-Site} header.
++ * It also aborts the render of a page that another origin loads without navigating to it, see
++ * {@link #setRenderChecked(boolean)}.
+  * Every setting that relaxes this - an exempted path, a policy that allows more, an action other
+  * than {@link CsrfAction#ABORT} - lets requests from other origins invoke listeners that the
+  * default would refuse.
+@@ -64,6 +66,8 @@ public class ResourceIsolationConfiguration
+ 
+ 	private String errorMessage = ResourceIsolationRequestCycleListener.ERROR_MESSAGE;
+ 
++	private boolean renderChecked = true;
++
+ 	private final Set<String> exemptedPaths = new LinkedHashSet<>();
+ 
+ 	private Function<ResourceIsolationConfiguration, ResourceIsolationRequestCycleListener>
+@@ -179,8 +183,9 @@ public class ResourceIsolationConfiguration
+ 	}
+ 
+ 	/**
+-	 * Sets what the listener does when a policy disallows a listener invocation.
+-	 * {@link CsrfAction#ALLOW} only logs such a request and lets it through.
++	 * Sets what the listener does when a policy disallows a listener invocation or the render of a
++	 * page. {@link CsrfAction#ALLOW} only logs such a request and lets it through. A render has no
++	 * listener to suppress, so {@link CsrfAction#SUPPRESS} aborts it.
+ 	 *
+ 	 * @param action
+ 	 *            the action, {@link CsrfAction#ABORT} by default
+@@ -193,7 +198,7 @@ public class ResourceIsolationConfiguration
+ 	}
+ 
+ 	/**
+-	 * @return what the listener does when a policy disallows a listener invocation
++	 * @return what the listener does when a policy disallows a listener invocation or a render
+ 	 */
+ 	public CsrfAction getDisallowedOutcomeAction()
+ 	{
+@@ -243,6 +248,38 @@ public class ResourceIsolationConfiguration
+ 		return errorMessage;
+ 	}
+ 
++	/**
++	 * Sets whether the listener asks the policies about the renders of pages as well. By default it
++	 * does, and {@link FetchMetadataResourceIsolationPolicy} lets another origin reach a page only
++	 * by navigating to it. A page that is loaded by another origin as a script, an image or another
++	 * subresource, through {@code fetch}, or inside an {@code <object>} or {@code <embed>} is
++	 * refused before it is created. A request that none of the policies can decide on, such as one
++	 * from a client that sends no Fetch Metadata, is always rendered.
++	 * <p>
++	 * To let other origins load only some pages, put a policy in front that answers
++	 * {@link IResourceIsolationPolicy#isRenderAllowed} for those. Unlike an
++	 * {@link #addExemptedPaths(String...) exempted path}, that does not let other origins invoke
++	 * the listeners of these pages.
++	 *
++	 * @param renderChecked
++	 *            {@code false} to let any origin load the pages in any way
++	 * @return {@code this}, for chaining
++	 */
++	public ResourceIsolationConfiguration setRenderChecked(boolean renderChecked)
++	{
++		this.renderChecked = renderChecked;
++		return this;
++	}
++
++	/**
++	 * @return whether the listener asks the policies about the renders of pages, {@code true} by
++	 *         default
++	 */
++	public boolean isRenderChecked()
++	{
++		return renderChecked;
++	}
++
+ 	/**
+ 	 * Exempts paths that are meant to be used from other origins: the listener does not check a
+ 	 * request to them, so any origin can invoke the listeners of the pages they lead to. A path is
+diff --git a/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationRequestCycleListener.java b/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationRequestCycleListener.java
+index 1471648a..9a341d00 100644
+--- a/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationRequestCycleListener.java
++++ b/wicket-core/src/main/java/org/apache/wicket/protocol/http/ResourceIsolationRequestCycleListener.java
+@@ -31,6 +31,7 @@ import java.util.TreeMap;
+ import java.util.TreeSet;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ 
++import jakarta.servlet.DispatcherType;
+ import jakarta.servlet.http.HttpServletRequest;
+ import jakarta.servlet.http.HttpServletRequestWrapper;
+ import jakarta.servlet.http.HttpServletResponse;
+@@ -67,6 +68,10 @@ import org.slf4j.LoggerFactory;
+  * {@link FetchMetadataResourceIsolationPolicy} by default - the actions to take and the URL paths
+  * that are exempted because they are intended to be used cross-site. A subclass is registered
+  * through {@link ResourceIsolationConfiguration#setListenerFactory(java.util.function.Function)}.
++ * Besides listener invocations, the listener checks the renders of pages: a page can be reached
++ * from another origin by a navigation, but not be loaded by it in any other way. See
++ * {@link IResourceIsolationPolicy#isRenderAllowed}.
++ * <p>
+  * An application must not add a listener of this class to its request cycle listeners itself:
+  * {@link WebApplication} refuses to start when it finds one, whether the configuration is enabled
+  * or not.
+@@ -168,6 +173,8 @@ public class ResourceIsolationRequestCycleListener implements IRequestCycleListe
+ 	 */
+ 	private String errorMessage = ERROR_MESSAGE;
+ 
++	private final boolean renderChecked;
++
+ 	private final Set<String> exemptedPaths = new HashSet<>();
+ 	
+ 	private final List<IResourceIsolationPolicy> resourceIsolationPolicies = new ArrayList<>();
+@@ -230,6 +237,7 @@ public class ResourceIsolationRequestCycleListener implements IRequestCycleListe
+ 		this.disallowedOutcomeAction = configuration.getDisallowedOutcomeAction();
+ 		this.errorCode = configuration.getErrorCode();
+ 		this.errorMessage = configuration.getErrorMessage();
++		this.renderChecked = configuration.isRenderChecked();
+ 		this.exemptedPaths.addAll(configuration.getExemptedPaths());
+ 	}
+ 
+@@ -390,9 +398,10 @@ public class ResourceIsolationRequestCycleListener implements IRequestCycleListe
+ 	}
+ 
+ 	/**
+-	 * Override to change the request handler types that are checked. Currently only action handlers
+-	 * (form submits, link clicks, AJAX events) are checked, except those that implement
+-	 * {@link IResourceIsolationExempt}.
++	 * Override to change the request handler types that are checked as a listener invocation.
++	 * Currently only action handlers (form submits, link clicks, AJAX events) are checked, except
++	 * those that implement {@link IResourceIsolationExempt}. Renders have a check of their own, see
++	 * {@link #isRenderChecked(RenderPageRequestHandler)}.
+ 	 *
+ 	 * @param handler
+ 	 *            the handler that is currently processing
+@@ -405,14 +414,34 @@ public class ResourceIsolationRequestCycleListener implements IRequestCycleListe
+ 			&& !(handler instanceof IResourceIsolationExempt);
+ 	}
+ 
++	/**
++	 * Override to change which renders are checked. By default all are, except when the
++	 * configuration {@link ResourceIsolationConfiguration#setRenderChecked(boolean) turns the check
++	 * off} or the handler implements {@link IResourceIsolationExempt}.
++	 * <p>
++	 * The page has usually not been created yet, so {@link #isChecked(IRequestablePage)} is not
++	 * asked about it. To opt a page out here, look at
++	 * {@link RenderPageRequestHandler#getPageClass()}.
++	 *
++	 * @param handler
++	 *            the handler that is currently processing
++	 * @return true when the policies decide whether the page may be rendered
++	 * @since 12.0.0
++	 */
++	protected boolean isRenderChecked(RenderPageRequestHandler handler)
++	{
++		return renderChecked && !(handler instanceof IResourceIsolationExempt);
++	}
++
+ 	/**
+ 	 * Determines what the request does with the targeted page, so that the policies can distinguish
+ 	 * a render - which may legitimately be the result of a top-level navigation from another site -
+ 	 * from a listener invocation, which must never come from another site.
+ 	 * <p>
+ 	 * Note that {@link #isChecked(IRequestHandler)} excludes renders by default, so policies only
+-	 * see {@link RequestType#RENDER} when that method is overridden to extend resource isolation to
+-	 * page renders.
++	 * see {@link RequestType#RENDER} when that method is overridden to treat a render as a listener
++	 * invocation: the page is then created before it is checked, and a render none of the policies
++	 * can decide on gets the action for an unknown outcome.
+ 	 *
+ 	 * @param handler
+ 	 *            the handler that is currently processing
+@@ -495,6 +524,15 @@ public class ResourceIsolationRequestCycleListener implements IRequestCycleListe
+ 				unknownOutcomeAction.apply(this, containerRequest, targetedPage);
+ 			}
+ 		}
++		else if (handler instanceof RenderPageRequestHandler renderHandler &&
++			isRenderChecked(renderHandler))
++		{
++			if (cycle.getRequest()
++				.getContainerRequest() instanceof HttpServletRequest containerRequest)
++			{
++				checkRender(containerRequest, renderHandler);
++			}
++		}
+ 		else
+ 		{
+ 			if (log.isTraceEnabled())
+@@ -503,6 +541,40 @@ public class ResourceIsolationRequestCycleListener implements IRequestCycleListe
+ 		}
+ 	}
+ 
++	private void checkRender(HttpServletRequest request, RenderPageRequestHandler handler)
++	{
++		// The container asks for the error page, whichever request failed.
++		if (request.getDispatcherType() == DispatcherType.ERROR ||
++			exemptedPaths.contains(request.getPathInfo()) || !isRenderDisallowed(request, handler))
++		{
++			return;
++		}
++
++		if (disallowedOutcomeAction == CsrfAction.ALLOW)
++		{
++			log.info("Page loaded by another origin, request URL: {}, action: allowed",
++				request.getRequestURL());
++			return;
++		}
++
++		log.info("Page loaded by another origin, request URL: {}, action: aborted with error {} {}",
++			request.getRequestURL(), errorCode, errorMessage);
++		throw new AbortWithHttpErrorCodeException(errorCode, errorMessage);
++	}
++
++	private boolean isRenderDisallowed(HttpServletRequest request, RenderPageRequestHandler handler)
++	{
++		for (IResourceIsolationPolicy policy : resourceIsolationPolicies)
++		{
++			ResourceIsolationOutcome outcome = policy.isRenderAllowed(request, handler);
++			if (!ResourceIsolationOutcome.UNKNOWN.equals(outcome))
++			{
++				return ResourceIsolationOutcome.DISALLOWED.equals(outcome);
++			}
++		}
++		return false;
++	}
++
+ 	/**
+ 	 * Decides whether {@code request} may invoke a listener on {@code targetedPage} when that
+ 	 * request is not processed by a {@link RequestCycle} of its own, so that
+diff --git a/wicket-user-guide/src/main/asciidoc/security/security_5.adoc b/wicket-user-guide/src/main/asciidoc/security/security_5.adoc
+index 31d513e8..d9875056 100644
+--- a/wicket-user-guide/src/main/asciidoc/security/security_5.adoc
++++ b/wicket-user-guide/src/main/asciidoc/security/security_5.adoc
+@@ -35,28 +35,44 @@ The listener is configured through _ResourceIsolationConfiguration_, which we ge
+ 
+ _setEnabled(false)_ turns the protection off. An application must not add a _ResourceIsolationRequestCycleListener_ to its request cycle listeners itself, whether the configuration is enabled or not: the application refuses to start when it finds one. A subclass of the listener is registered through the configuration instead, as shown below.
+ 
+-By default _ResourceIsolationRequestCycleListener_ checks only event handlers requests, i.e. a cross-origin requests cannot execute _Link.onClick()_ or submit forms (_Form.onSubmit()_). Any request to render pages are still allowed so Wicket pages could be easily embedded in other applications. To extend CSRF protection to page renders we can register a subclass of the listener that overrides _isChecked(IRequestHandler handler)_ to check _RenderPageRequestHandler_ as well. The configuration creates the listener with a factory, which we replace:
++By default _ResourceIsolationRequestCycleListener_ checks two kinds of requests:
++
++* A request that invokes a listener, such as _Link.onClick()_ or _Form.onSubmit()_, is refused when it comes from another origin.
++* A request that renders a page is refused when another origin loads the page without navigating to it: as a script, an image or another subresource, through _fetch_, or inside an _<object>_ or _<embed>_. The page is refused before it is created, so none of its code runs.
++
++Navigating to a page stays possible from anywhere. Other sites can link to our pages, show them in an _<iframe>_ as far as our <<security.adoc#_content_security_policy_csp,Content Security Policy>> allows it, and post a form to them, which is how a payment or identity provider sends a user back.
++
++_setRenderChecked(false)_ turns the check of renders off. To let other origins load only some of our pages, for example a page that renders a feed, we put a policy in front of the default one:
+ 
+ [source,java]
+ ----
++public class PublicPagesPolicy implements IResourceIsolationPolicy {
++  @Override
++  public ResourceIsolationOutcome isRequestAllowed(HttpServletRequest request,
++	IRequestablePage targetPage) {
++	return ResourceIsolationOutcome.UNKNOWN;
++  }
++
++  @Override
++  public ResourceIsolationOutcome isRenderAllowed(HttpServletRequest request,
++	IPageClassRequestHandler target) {
++	return FeedPage.class.equals(target.getPageClass()) ? ResourceIsolationOutcome.ALLOWED
++	    : ResourceIsolationOutcome.UNKNOWN;
++  }
++}
++
+   @Override
+  protected void init() {
+   super.init();
+   getSecuritySettings().getResourceIsolationConfiguration()
+-	.setListenerFactory(configuration -> new ResourceIsolationRequestCycleListener(configuration) {
+-	    @Override
+-	    protected boolean isChecked(IRequestHandler handler) {
+-	        // check page renders too
+-	        return super.isChecked(handler) || handler instanceof RenderPageRequestHandler;
+-	    }
+-	});
++	.setPolicies(new PublicPagesPolicy(), new FetchMetadataResourceIsolationPolicy());
+   // ...
+  }
+ ----
+ 
+ An __IResourceIsolationPolicy__ returns a __ResourceIsolationOutcome__ after processing a request, which can be one of 3 values (__ALLOWED__, __DISALLOWED__, __UNKNOWN__). The __ResourceIsolationRequestCycleListener__ checks the __IResourceIsolationPolicy__ objects in order and uses the first outcome that is not __UNKNOWN__ to trigger the appropriate action. If all return __UNKNOWN__ the action set with __setUnknownOutcomeAction__ is applied, and a disallowed request gets the one set with __setDisallowedOutcomeAction__. Both abort the request by default.
+ 
+-By default the listener consults only __FetchMetadataResourceIsolationPolicy__, which checks the Fetch Metadata headers. A request that carries none, such as one from a browser that does not send them, or from a page served over plain HTTP from a host other than _localhost_, therefore has an unknown outcome, and is aborted when it invokes a listener. _setPolicies()_ replaces the policies with our own, for example to add a custom policy, or __OriginResourceIsolationPolicy__, which judges a request by its Origin and Referer headers. It contains the refactored logic of the former __CsrfPreventionRequestCycleListener__, which was removed in Wicket 10, and it is not a reliable judge of a request in general: a browser sends no Origin on a plain GET, and the page that links to us decides whether a Referer arrives.
++By default the listener consults only __FetchMetadataResourceIsolationPolicy__, which checks the Fetch Metadata headers. A request that carries none, such as one from a browser that does not send them, or from a page served over plain HTTP from a host other than _localhost_, therefore has an unknown outcome, and is aborted when it invokes a listener. When it renders a page it is let through, so crawlers, monitoring and other clients that are not browsers can read our pages. _setPolicies()_ replaces the policies with our own, for example to add a custom policy, or __OriginResourceIsolationPolicy__, which judges a request by its Origin and Referer headers. It contains the refactored logic of the former __CsrfPreventionRequestCycleListener__, which was removed in Wicket 10, and it is not a reliable judge of a request in general: a browser sends no Origin on a plain GET, and the page that links to us decides whether a Referer arrives.
+ 
+ For example:
+ [source,java]
+@@ -98,7 +114,7 @@ Besides these policies the listener consults fallback policies, which libraries
+ 
+ The _Sec-Fetch-Site_ header tells __FetchMetadataResourceIsolationPolicy__ where a request came from. A value of _same-origin_ means it was made from the very same scheme, host and port. _cross-site_ means it came from a different site altogether. _same-site_ sits in between: the same registrable domain and scheme, but a *different* origin - another subdomain, or another port. A _same-site_ request is therefore always cross-origin.
+ 
+-The policy allows _same-origin_ requests, and browser-initiated ones (_none_, such as a typed url or a bookmark). For a request from another origin it looks at what that request does with the page: rendering is allowed for a simple top-level navigation, so our pages stay linkable from anywhere, while invoking a listener is not.
++The policy allows _same-origin_ requests, and browser-initiated ones (_none_, such as a typed url or a bookmark). For a request from another origin it looks at what that request does with the page: rendering is allowed for a navigation, so our pages stay linkable from anywhere, while invoking a listener is not.
+ 
+ Because a _same-site_ request is cross-origin, it is treated as one: by default a sibling origin such as _other.example.com_ cannot execute _Link.onClick()_ or submit a form on _app.example.com_, even though the browser does send our session cookie along with such a request.
+ 
+-- 
+2.43.0
+
